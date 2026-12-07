@@ -7,11 +7,16 @@ import re
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
-from aiogram.types import Message
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from .config import Config
 from .r2 import R2
-from .rules import TARGET_CLOUD, TARGET_PRIVATE, parse_tag
+from .rules import TARGET_CLOUD, TARGET_PRIVATE
 from .store import Store
 
 log = logging.getLogger("r2-archive-bot")
@@ -19,17 +24,6 @@ log = logging.getLogger("r2-archive-bot")
 OFFICIAL_LIMIT = 20 * 1024 * 1024          # 官方 Bot API 下载上限
 LOCAL_LIMIT = 2 * 1024 * 1024 * 1024       # 自建本地 Bot API server 上限
 GROUP_FLUSH_DELAY = 1.5                     # 相册消息聚合等待（秒）
-
-HELP_TEXT = (
-    "📦 <b>归档机器人</b>\n\n"
-    "在来源群里发内容，用<b>结尾</b>的说明决定存到哪：\n\n"
-    "• 内容 + <code>mm</code> → 存到云盘（Cloudflare R2）\n"
-    "• 内容 + <code>mn</code> → 转发到私密群\n\n"
-    "例：\n"
-    "<code>https://example.com mm</code>\n"
-    "<code>这是一段笔记 mn</code>\n\n"
-    "支持链接、文字、图片、视频、文件等；处理完会回执，并按规则删除源消息（有权限时）。"
-)
 
 _BAD_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
@@ -61,68 +55,115 @@ class ArchiveBot:
         self.store = store
         self.media_limit = LOCAL_LIMIT if cfg.bot_api_base else OFFICIAL_LIMIT
         self._groups: dict[str, dict] = {}
+
+        # 运行状态：开始/停止总开关；目标由隐藏命令选定，切换目标需重新点「开始」
+        self.active = False          # 是否已点「开始」
+        self.awaiting_target = False  # 已开始、等待选择转存目标
+        self.target = None           # TARGET_PRIVATE / TARGET_CLOUD / None
+
         self.router = Router()
         self.router.message.register(
             self.on_message,
             F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP, ChatType.CHANNEL}),
         )
         self.router.message.register(self.on_private, F.chat.type == ChatType.PRIVATE)
+        self.router.callback_query.register(self.on_callback)
 
-    # ---------- 私聊菜单 ----------
+    # ---------- 私聊面板 ----------
+    @staticmethod
+    def _panel() -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            inline_keyboard=[[
+                InlineKeyboardButton(text="▶ 开始", callback_data="start"),
+                InlineKeyboardButton(text="⏹ 停止", callback_data="stop"),
+            ]]
+        )
+
     async def on_private(self, msg: Message):
         # 绑定了所有者时，只在私聊回应本人，其它人静默忽略
         if self.cfg.owner_id and (not msg.from_user or msg.from_user.id != self.cfg.owner_id):
             return
         text = (msg.text or "").strip()
-        cmd = text.split()[0].split("@")[0].lower() if text else ""
+        low = text.lower()
+        cmd = low.split()[0].split("@")[0] if low else ""
+
         if cmd == "/id":
             who = msg.from_user.id if msg.from_user else 0
             await msg.answer(f"你的 Telegram id：<code>{who}</code>", parse_mode="HTML")
-        elif cmd in ("/start", "/help"):
-            await msg.answer(HELP_TEXT, parse_mode="HTML")
+            return
 
-    # ---------- 入口 ----------
+        if cmd == "/start":
+            # 只给按钮，不做任何说明
+            await msg.answer("\u2063", reply_markup=self._panel())
+            return
+
+        # 隐藏命令：仅在已点「开始」等待选择目标时生效
+        if self.awaiting_target:
+            if low in ("私密", "sm"):
+                self.target = TARGET_PRIVATE
+                self.awaiting_target = False
+                log.info("目标已设为：私密频道")
+            elif low in ("云盘", "yun"):
+                self.target = TARGET_CLOUD
+                self.awaiting_target = False
+                log.info("目标已设为：云盘")
+
+    async def on_callback(self, cb: CallbackQuery):
+        if self.cfg.owner_id and (not cb.from_user or cb.from_user.id != self.cfg.owner_id):
+            await cb.answer()
+            return
+        data = cb.data or ""
+        if data == "start":
+            # 重新点「开始」= 复位目标，等待重新选择
+            self.active = True
+            self.awaiting_target = True
+            self.target = None
+            log.info("已开始，等待选择转存目标")
+        elif data == "stop":
+            self.active = False
+            self.awaiting_target = False
+            self.target = None
+            log.info("已停止")
+        await cb.answer()
+
+    # ---------- 群消息入口 ----------
     async def on_message(self, msg: Message):
         if msg.from_user and msg.from_user.id == self.bot.id:
             return
         if self.cfg.source_chats and msg.chat.id not in self.cfg.source_chats:
             return
-
-        target, clean = parse_tag(msg.text or msg.caption)
+        # 未开始或未选定目标：不处理
+        if not (self.active and self.target):
+            return
 
         # 相册：等待同组其它消息到齐后再一起处理
         if msg.media_group_id:
             group = self._groups.setdefault(
-                msg.media_group_id, {"target": None, "items": [], "task": None}
+                msg.media_group_id, {"items": [], "task": None}
             )
-            if target:
-                group["target"] = target
-            group["items"].append((msg, clean))
+            group["items"].append(msg)
             if group["task"]:
                 group["task"].cancel()
             group["task"] = asyncio.create_task(self._flush_group(msg.media_group_id))
             return
 
-        if not target:
-            return
-        await self._handle(msg, target, clean)
+        await self._handle(msg)
 
     async def _flush_group(self, gid: str):
         await asyncio.sleep(GROUP_FLUSH_DELAY)
         group = self._groups.pop(gid, None)
-        if not group or not group["target"]:
-            return  # 相册里没带说明，整组忽略
-        for msg, clean in group["items"]:
-            await self._handle(msg, group["target"], clean)
+        if not group:
+            return
+        for msg in group["items"]:
+            await self._handle(msg)
 
     # ---------- 分发 ----------
-    async def _handle(self, msg: Message, target: str, clean: str):
+    async def _handle(self, msg: Message):
         try:
-            if target == TARGET_PRIVATE:
+            if self.target == TARGET_PRIVATE:
                 await self._forward(msg)
-                await self._notify(msg, "✅ 已转发到私密群")
             else:
-                await self._to_cloud(msg, clean)
+                await self._to_cloud(msg)
         except Exception as exc:
             log.exception("处理失败 msg=%s", msg.message_id)
             await self._notify(msg, f"⚠️ 处理失败：{exc}")
@@ -132,7 +173,7 @@ class ArchiveBot:
     async def _forward(self, msg: Message):
         await self.bot.forward_message(self.cfg.private_chat_id, msg.chat.id, msg.message_id)
 
-    async def _to_cloud(self, msg: Message, clean: str):
+    async def _to_cloud(self, msg: Message):
         media = _media_of(msg)
         today = datetime.date.today().isoformat()
 
@@ -159,7 +200,7 @@ class ArchiveBot:
             return
 
         # 纯文本 / 链接
-        content = (clean or "").strip()
+        content = (msg.text or msg.caption or "").strip()
         if not content:
             raise ValueError("没有可保存的内容")
         uid = "txt:" + hashlib.sha1(content.encode("utf-8")).hexdigest()
@@ -192,7 +233,7 @@ class ArchiveBot:
             pass
 
     async def _delete_source(self, msg: Message):
-        # 客户发来的消息：有权限就删，没有就忽略
+        # 删除已转发的源消息：机器人是管理员时可删任何人发的消息，没有权限则忽略
         try:
             await self.bot.delete_message(msg.chat.id, msg.message_id)
         except Exception:

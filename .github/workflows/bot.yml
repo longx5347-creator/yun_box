@@ -1,12 +1,9 @@
 name: archive-bot
 
-# 机器人是常驻轮询进程，但 Actions 单个任务最长 6 小时。
-# 这里用「定时启动 + 顶掉旧任务」的方式做滚动重启，实现 7x24 常驻。
+# 手动触发：需要用机器人时，在 GitHub 仓库的 Actions 页点「Run workflow」启动。
+# 启动后自动运行 1 小时（60 分钟）后结束；也可以随时在页面上点 Cancel 提前停止。
 on:
   workflow_dispatch:
-  schedule:
-    # 每 5 小时拉起一次：00/05/10/15/20 点（UTC）。新任务会把旧任务取消。
-    - cron: "0 */5 * * *"
 
 # 同一时刻只允许一个实例，避免 Telegram getUpdates 冲突（terminated by other getUpdates）
 concurrency:
@@ -16,8 +13,8 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    # 小于 6 小时上限；配合上面的 cron 到点由新任务顶替，形成无缝滚动重启
-    timeout-minutes: 350
+    # 单次运行 1 小时后自动结束
+    timeout-minutes: 60
 
     # 所有配置都从仓库 Secrets 注入，代码里不落任何密钥
     env:

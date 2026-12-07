@@ -20,6 +20,17 @@ OFFICIAL_LIMIT = 20 * 1024 * 1024          # 官方 Bot API 下载上限
 LOCAL_LIMIT = 2 * 1024 * 1024 * 1024       # 自建本地 Bot API server 上限
 GROUP_FLUSH_DELAY = 1.5                     # 相册消息聚合等待（秒）
 
+HELP_TEXT = (
+    "📦 <b>归档机器人</b>\n\n"
+    "在来源群里发内容，用<b>结尾</b>的说明决定存到哪：\n\n"
+    "• 内容 + <code>mm</code> → 存到云盘（Cloudflare R2）\n"
+    "• 内容 + <code>mn</code> → 转发到私密群\n\n"
+    "例：\n"
+    "<code>https://example.com mm</code>\n"
+    "<code>这是一段笔记 mn</code>\n\n"
+    "支持链接、文字、图片、视频、文件等；处理完会回执，并按规则删除源消息（有权限时）。"
+)
+
 _BAD_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
 
@@ -55,6 +66,20 @@ class ArchiveBot:
             self.on_message,
             F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP, ChatType.CHANNEL}),
         )
+        self.router.message.register(self.on_private, F.chat.type == ChatType.PRIVATE)
+
+    # ---------- 私聊菜单 ----------
+    async def on_private(self, msg: Message):
+        # 绑定了所有者时，只在私聊回应本人，其它人静默忽略
+        if self.cfg.owner_id and (not msg.from_user or msg.from_user.id != self.cfg.owner_id):
+            return
+        text = (msg.text or "").strip()
+        cmd = text.split()[0].split("@")[0].lower() if text else ""
+        if cmd == "/id":
+            who = msg.from_user.id if msg.from_user else 0
+            await msg.answer(f"你的 Telegram id：<code>{who}</code>", parse_mode="HTML")
+        elif cmd in ("/start", "/help"):
+            await msg.answer(HELP_TEXT, parse_mode="HTML")
 
     # ---------- 入口 ----------
     async def on_message(self, msg: Message):

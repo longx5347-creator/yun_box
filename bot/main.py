@@ -4,6 +4,7 @@ import logging
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
+from aiogram.types import BotCommand
 
 from .config import load_config
 from .handler import ArchiveBot
@@ -34,6 +35,14 @@ async def run():
 
     me = await bot.get_me()
     log.info("机器人 @%s 已启动，监听中…", me.username)
+
+    # 设置命令菜单（私聊里点「/」或左侧菜单能看到）
+    await bot.set_my_commands([
+        BotCommand(command="start", description="开始 / 查看用法"),
+        BotCommand(command="help", description="查看用法说明"),
+        BotCommand(command="id", description="查看我的 Telegram ID"),
+    ])
+
     if not cfg.bot_api_base:
         log.info("当前用官方 Bot API：单个文件下载上限 20MB；如需大文件请配置 BOT_API_BASE")
 

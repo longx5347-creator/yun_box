@@ -21,6 +21,7 @@ class Config:
     bot_token: str
     private_chat_id: int
     source_chats: list | None
+    owner_id: int | None
     bot_api_base: str
     r2_account_id: str
     r2_access_key: str
@@ -58,6 +59,7 @@ def load_config() -> Config:
         bot_token=_env("BOT_TOKEN"),
         private_chat_id=int(_env("PRIVATE_CHAT_ID", "0")),
         source_chats=_parse_ids(_env("SOURCE_CHATS")),
+        owner_id=int(_env("OWNER_ID")) if _env("OWNER_ID") else None,
         bot_api_base=_env("BOT_API_BASE").strip(),
         r2_account_id=_env("R2_ACCOUNT_ID"),
         r2_access_key=_env("R2_ACCESS_KEY_ID"),

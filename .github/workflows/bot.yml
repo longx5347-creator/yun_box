@@ -24,6 +24,7 @@ jobs:
       BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
       PRIVATE_CHAT_ID: ${{ secrets.PRIVATE_CHAT_ID }}
       SOURCE_CHATS: ${{ secrets.SOURCE_CHATS }}
+      OWNER_ID: ${{ secrets.OWNER_ID }}
       BOT_API_BASE: ${{ secrets.BOT_API_BASE }}
       R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
       R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}

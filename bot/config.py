@@ -42,6 +42,12 @@ def _parse_ids(raw: str):
     return items or None
 
 
+def _env(name: str, default: str = "") -> str:
+    # 环境变量缺失或为空串时都回退默认值（Actions 里未设置的 Secret 会注入空串）
+    value = os.environ.get(name)
+    return default if not value else value
+
+
 def load_config() -> Config:
     e = os.environ.get
     missing = [k for k in _REQUIRED if not e(k)]
@@ -49,17 +55,17 @@ def load_config() -> Config:
         raise SystemExit("缺少必需的环境变量：" + ", ".join(missing))
 
     return Config(
-        bot_token=e("BOT_TOKEN", ""),
-        private_chat_id=int(e("PRIVATE_CHAT_ID", "0")),
-        source_chats=_parse_ids(e("SOURCE_CHATS", "")),
-        bot_api_base=e("BOT_API_BASE", "").strip(),
-        r2_account_id=e("R2_ACCOUNT_ID", ""),
-        r2_access_key=e("R2_ACCESS_KEY_ID", ""),
-        r2_secret_key=e("R2_SECRET_ACCESS_KEY", ""),
-        r2_bucket=e("R2_BUCKET", ""),
-        r2_prefix=e("R2_PREFIX", "tg"),
-        notify=e("NOTIFY", "true").lower() == "true",
-        notify_ttl=int(e("NOTIFY_TTL", "3")),
-        db_path=e("DB_PATH", "archive.db"),
-        log_level=e("LOG_LEVEL", "INFO").upper(),
+        bot_token=_env("BOT_TOKEN"),
+        private_chat_id=int(_env("PRIVATE_CHAT_ID", "0")),
+        source_chats=_parse_ids(_env("SOURCE_CHATS")),
+        bot_api_base=_env("BOT_API_BASE").strip(),
+        r2_account_id=_env("R2_ACCOUNT_ID"),
+        r2_access_key=_env("R2_ACCESS_KEY_ID"),
+        r2_secret_key=_env("R2_SECRET_ACCESS_KEY"),
+        r2_bucket=_env("R2_BUCKET"),
+        r2_prefix=_env("R2_PREFIX", "tg"),
+        notify=_env("NOTIFY", "true").lower() == "true",
+        notify_ttl=int(_env("NOTIFY_TTL", "3")),
+        db_path=_env("DB_PATH", "archive.db"),
+        log_level=_env("LOG_LEVEL", "INFO").upper(),
     )

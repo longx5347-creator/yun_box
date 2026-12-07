@@ -70,16 +70,30 @@ class ArchiveBot:
     def _panel() -> ReplyKeyboardMarkup:
         return ReplyKeyboardMarkup(
             keyboard=[[
-                KeyboardButton(text="▶ 启动"),
-                KeyboardButton(text="⏹ 停止"),
+                KeyboardButton(text="启动"),
+                KeyboardButton(text="停止"),
             ]],
             resize_keyboard=True,
             is_persistent=True,
         )
 
+    async def push_panel(self):
+        """启动时直接把键盘贴到所有者私聊的最下面，无需再发 /start。"""
+        if not self.cfg.owner_id:
+            return
+        try:
+            await self.bot.send_message(self.cfg.owner_id, "\u2063", reply_markup=self._panel())
+        except Exception as exc:
+            log.warning("推送面板失败: %s", exc)
+
+    def _is_owner(self, user) -> bool:
+        if not self.cfg.owner_id:
+            return True
+        return bool(user) and user.id == self.cfg.owner_id
+
     async def on_private(self, msg: Message):
-        # 绑定了所有者时，只在私聊回应本人，其它人静默忽略
-        if self.cfg.owner_id and (not msg.from_user or msg.from_user.id != self.cfg.owner_id):
+        # 管理权限唯一：只在私聊回应所有者本人，其它人静默忽略
+        if not self._is_owner(msg.from_user):
             return
         text = (msg.text or "").strip()
         low = text.lower()
@@ -90,17 +104,12 @@ class ArchiveBot:
             await msg.answer(f"你的 Telegram id：<code>{who}</code>", parse_mode="HTML")
             return
 
-        if cmd == "/start":
-            # 把按钮贴到最下面打字处
-            await msg.answer("\u2063", reply_markup=self._panel())
-            return
-
         # 面板按钮（权限最高）
-        if text in ("▶ 启动", "启动", "开始"):
+        if text in ("启动", "开始"):
             self.power = True
             log.info("私聊：已启动，恢复接收群组开始命令")
             return
-        if text in ("⏹ 停止", "停止"):
+        if text == "停止":
             self.power = False
             self.group_started = False
             log.info("私聊：已停止，全部活动强制停止")
@@ -121,8 +130,10 @@ class ArchiveBot:
         if self.cfg.source_chats and msg.chat.id not in self.cfg.source_chats:
             return
 
-        # 群组/频道里的开始命令：仅在私聊总电源打开时生效
+        # 群组/频道里的开始命令：仅所有者可发，且需私聊总电源打开
         if (msg.text or "").strip() in GROUP_START_WORDS:
+            if not self._is_owner(msg.from_user):
+                return
             if self.power:
                 self.group_started = True
                 log.info("收到群组开始命令 chat=%s", msg.chat.id)

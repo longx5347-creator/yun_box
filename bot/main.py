@@ -35,8 +35,9 @@ async def run():
     me = await bot.get_me()
     log.info("机器人 @%s 已启动，监听中…", me.username)
 
-    # 隐藏菜单：清空命令列表，只保留私聊里的「开始/停止」按钮
+    # 隐藏命令菜单，并把「启动/停止」键盘直接贴到所有者私聊最下面（无需再发 /start）
     await bot.delete_my_commands()
+    await app.push_panel()
 
     if not cfg.bot_api_base:
         log.info("当前用官方 Bot API：单个文件下载上限 20MB；如需大文件请配置 BOT_API_BASE")

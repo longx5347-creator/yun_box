@@ -5,7 +5,7 @@ import io
 import logging
 import re
 
-from aiogram import Bot, F, Router
+from aiogram import Bot, Router
 from aiogram.enums import ChatType
 from aiogram.types import KeyboardButton, Message, ReplyKeyboardMarkup
 
@@ -19,8 +19,6 @@ log = logging.getLogger("r2-archive-bot")
 OFFICIAL_LIMIT = 20 * 1024 * 1024          # 官方 Bot API 下载上限
 LOCAL_LIMIT = 2 * 1024 * 1024 * 1024       # 自建本地 Bot API server 上限
 GROUP_FLUSH_DELAY = 1.5                     # 相册消息聚合等待（秒）
-
-GROUP_START_WORDS = {"开始", "/开始"}        # 群组/频道里的开始命令
 
 _BAD_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
@@ -45,6 +43,14 @@ def _media_of(msg: Message):
 
 
 class ArchiveBot:
+    """流程：
+    私聊点「启动」-> 放开群组/频道接收「开始」命令
+    群组/频道发「开始」-> 进入选择目标状态
+    群组/频道（或私聊）发 私密/sm 或 云盘/yun -> 选定目的地
+    之后 文件/文档/链接 等全部自动转存，并删除源消息
+    私聊点「停止」-> 全部强制停止；私聊具备与群组/频道相同的控制命令。
+    """
+
     def __init__(self, bot: Bot, cfg: Config, r2: R2, store: Store):
         self.bot = bot
         self.cfg = cfg
@@ -53,17 +59,13 @@ class ArchiveBot:
         self.media_limit = LOCAL_LIMIT if cfg.bot_api_base else OFFICIAL_LIMIT
         self._groups: dict[str, dict] = {}
 
-        # 私聊按钮权限最高：power 为总电源，关闭即强制停止一切
-        self.power = True              # 私聊「启动/停止」控制，关闭后不再接收群组开始命令
-        self.group_started = False     # 群组/频道里是否已发过「开始」命令
-        self.target = None             # TARGET_PRIVATE / TARGET_CLOUD / None（私聊隐藏命令选择）
+        # 总电源默认关闭，需在私聊点「启动」才开始工作
+        self.power = False         # 私聊「启动/停止」控制，权限最高
+        self.armed = False         # 收到「开始」后进入选择目标状态
+        self.target = None         # TARGET_PRIVATE / TARGET_CLOUD / None
 
         self.router = Router()
-        self.router.message.register(
-            self.on_message,
-            F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP, ChatType.CHANNEL}),
-        )
-        self.router.message.register(self.on_private, F.chat.type == ChatType.PRIVATE)
+        self.router.message.register(self.on_message)
 
     # ---------- 私聊面板（贴在最下面打字处的常驻键盘） ----------
     @staticmethod
@@ -91,56 +93,31 @@ class ArchiveBot:
             return True
         return bool(user) and user.id == self.cfg.owner_id
 
-    async def on_private(self, msg: Message):
-        # 管理权限唯一：只在私聊回应所有者本人，其它人静默忽略
-        if not self._is_owner(msg.from_user):
-            return
-        text = (msg.text or "").strip()
-        low = text.lower()
-        cmd = low.split()[0].split("@")[0] if low else ""
-
-        if cmd == "/id":
-            who = msg.from_user.id if msg.from_user else 0
-            await msg.answer(f"你的 Telegram id：<code>{who}</code>", parse_mode="HTML")
-            return
-
-        # 面板按钮（权限最高）
-        if text in ("启动", "开始"):
-            self.power = True
-            log.info("私聊：已启动，恢复接收群组开始命令")
-            return
-        if text == "停止":
-            self.power = False
-            self.group_started = False
-            log.info("私聊：已停止，全部活动强制停止")
-            return
-
-        # 隐藏命令：选择转存目标
-        if low in ("私密", "sm"):
-            self.target = TARGET_PRIVATE
-            log.info("目标已设为：私密频道")
-        elif low in ("云盘", "yun"):
-            self.target = TARGET_CLOUD
-            log.info("目标已设为：云盘")
-
-    # ---------- 群组 / 频道入口 ----------
+    # ---------- 统一入口 ----------
     async def on_message(self, msg: Message):
         if msg.from_user and msg.from_user.id == self.bot.id:
             return
-        if self.cfg.source_chats and msg.chat.id not in self.cfg.source_chats:
-            return
+        is_private = msg.chat.type == ChatType.PRIVATE
 
-        # 群组/频道里的开始命令：仅所有者可发，且需私聊总电源打开
-        if (msg.text or "").strip() in GROUP_START_WORDS:
+        if is_private:
+            # 私聊只服务所有者
             if not self._is_owner(msg.from_user):
                 return
-            if self.power:
-                self.group_started = True
-                log.info("收到群组开始命令 chat=%s", msg.chat.id)
+        elif self.cfg.source_chats and msg.chat.id not in self.cfg.source_chats:
             return
 
-        # 私聊未启动 / 群组未发开始 / 未选目标：不处理
-        if not (self.power and self.group_started and self.target):
+        text = (msg.text or "").strip()
+        low = text.lower()
+
+        # 私聊专有：电源按钮 / id
+        if is_private and await self._private_control(msg, text, low):
+            return
+        # 控制命令（私聊与群组/频道通用，仅所有者有效）
+        if await self._control(msg, text, low):
+            return
+
+        # 未启动 / 未选目标：不转存
+        if not (self.power and self.target):
             return
 
         # 相册：等待同组其它消息到齐后再一起处理
@@ -155,6 +132,54 @@ class ArchiveBot:
             return
 
         await self._handle(msg)
+
+    async def _private_control(self, msg: Message, text: str, low: str) -> bool:
+        cmd = low.split()[0].split("@")[0] if low else ""
+        if cmd == "/id":
+            who = msg.from_user.id if msg.from_user else 0
+            await msg.answer(f"你的 Telegram id：<code>{who}</code>", parse_mode="HTML")
+            return True
+        if cmd in ("/start", "/help"):
+            # 仅作兜底：重贴一次键盘，避免被当成内容转存
+            await msg.answer("\u2063", reply_markup=self._panel())
+            return True
+        if text == "启动":
+            self.power = True
+            self.armed = False
+            self.target = None
+            log.info("私聊：已启动，可接收「开始」命令")
+            return True
+        if text == "停止":
+            self.power = False
+            self.armed = False
+            self.target = None
+            log.info("私聊：已停止，全部活动强制停止")
+            return True
+        return False
+
+    async def _control(self, msg: Message, text: str, low: str) -> bool:
+        # 控制命令仅所有者有效，其他人发的一律忽略
+        if not self._is_owner(msg.from_user):
+            return False
+        if text in ("开始", "/开始"):
+            if self.power:
+                self.armed = True
+                self.target = None
+                log.info("收到「开始」命令 chat=%s，进入选择目标状态", msg.chat.id)
+            return True
+        if low in ("私密", "sm"):
+            if self.power and self.armed:
+                self.target = TARGET_PRIVATE
+                self.armed = False
+                log.info("已选择目的地：私密频道")
+            return True
+        if low in ("云盘", "yun"):
+            if self.power and self.armed:
+                self.target = TARGET_CLOUD
+                self.armed = False
+                log.info("已选择目的地：云盘")
+            return True
+        return False
 
     async def _flush_group(self, gid: str):
         await asyncio.sleep(GROUP_FLUSH_DELAY)

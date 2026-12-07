@@ -218,8 +218,9 @@ class ArchiveBot:
         except Exception as exc:
             log.exception("处理失败 msg=%s", msg.message_id)
             await self._notify(msg, f"⚠️ 处理失败：{exc}")
-        finally:
-            await self._delete_source(msg)
+            # 转存失败时保留源消息，避免内容丢失
+            return
+        await self._delete_source(msg)
 
     async def _forward(self, msg: Message):
         await self.bot.forward_message(self.cfg.private_chat_id, msg.chat.id, msg.message_id)

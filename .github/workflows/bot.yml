@@ -1,0 +1,49 @@
+name: archive-bot
+
+# 机器人是常驻轮询进程，但 Actions 单个任务最长 6 小时。
+# 这里用「定时启动 + 顶掉旧任务」的方式做滚动重启，实现 7x24 常驻。
+on:
+  workflow_dispatch:
+  schedule:
+    # 每 5 小时拉起一次：00/05/10/15/20 点（UTC）。新任务会把旧任务取消。
+    - cron: "0 */5 * * *"
+
+# 同一时刻只允许一个实例，避免 Telegram getUpdates 冲突（terminated by other getUpdates）
+concurrency:
+  group: archive-bot
+  cancel-in-progress: true
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    # 小于 6 小时上限；配合上面的 cron 到点由新任务顶替，形成无缝滚动重启
+    timeout-minutes: 350
+
+    # 所有配置都从仓库 Secrets 注入，代码里不落任何密钥
+    env:
+      BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+      PRIVATE_CHAT_ID: ${{ secrets.PRIVATE_CHAT_ID }}
+      SOURCE_CHATS: ${{ secrets.SOURCE_CHATS }}
+      BOT_API_BASE: ${{ secrets.BOT_API_BASE }}
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
+      R2_PREFIX: ${{ secrets.R2_PREFIX }}
+      NOTIFY: ${{ secrets.NOTIFY }}
+      NOTIFY_TTL: ${{ secrets.NOTIFY_TTL }}
+      LOG_LEVEL: ${{ secrets.LOG_LEVEL }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: 安装依赖
+        run: pip install -r requirements.txt
+
+      - name: 启动机器人
+        run: python -m bot.main

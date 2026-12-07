@@ -6,7 +6,7 @@ import logging
 import re
 
 from aiogram import Bot, Router
-from aiogram.enums import ChatType
+from aiogram.enums import ChatMemberStatus, ChatType
 from aiogram.types import KeyboardButton, Message, ReplyKeyboardMarkup
 
 from .config import Config
@@ -93,6 +93,14 @@ class ArchiveBot:
             return True
         return bool(user) and user.id == self.cfg.owner_id
 
+    async def _is_group_admin(self, chat_id: int, user_id: int) -> bool:
+        try:
+            member = await self.bot.get_chat_member(chat_id, user_id)
+        except Exception as exc:
+            log.warning("查询管理员身份失败 chat=%s user=%s: %s", chat_id, user_id, exc)
+            return False
+        return member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR)
+
     # ---------- 统一入口 ----------
     async def on_message(self, msg: Message):
         if msg.from_user and msg.from_user.id == self.bot.id:
@@ -158,15 +166,23 @@ class ArchiveBot:
         return False
 
     async def _control(self, msg: Message, text: str, low: str) -> bool:
-        # 控制命令仅所有者有效，其他人发的一律忽略
-        if not self._is_owner(msg.from_user):
-            return False
+        # 「开始」命令：群组/频道里管理员（含创建者）或所有者均可触发
         if text in ("开始", "/开始"):
+            allowed = self._is_owner(msg.from_user)
+            if not allowed and msg.chat.type != ChatType.PRIVATE and msg.from_user:
+                allowed = await self._is_group_admin(msg.chat.id, msg.from_user.id)
+            if not allowed:
+                return False
             if self.power:
                 self.armed = True
                 self.target = None
-                log.info("收到「开始」命令 chat=%s，进入选择目标状态", msg.chat.id)
+                log.info("收到「开始」命令 chat=%s user=%s，进入选择目标状态",
+                         msg.chat.id, msg.from_user.id if msg.from_user else None)
             return True
+
+        # 其余控制命令仅所有者有效，其他人发的一律忽略
+        if not self._is_owner(msg.from_user):
+            return False
         if low in ("私密", "sm"):
             if self.power and self.armed:
                 self.target = TARGET_PRIVATE

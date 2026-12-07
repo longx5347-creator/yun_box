@@ -166,34 +166,37 @@ class ArchiveBot:
         return False
 
     async def _control(self, msg: Message, text: str, low: str) -> bool:
-        # 「开始」命令：群组/频道里管理员（含创建者）或所有者均可触发
-        if text in ("开始", "/开始"):
-            allowed = self._is_owner(msg.from_user)
-            if not allowed and msg.chat.type != ChatType.PRIVATE and msg.from_user:
-                allowed = await self._is_group_admin(msg.chat.id, msg.from_user.id)
-            if not allowed:
-                return False
+        is_start = text in ("开始", "/开始")
+        is_private_target = low in ("私密", "sm")
+        is_cloud_target = low in ("云盘", "yun")
+        if not (is_start or is_private_target or is_cloud_target):
+            return False
+
+        # 权限：私聊仅所有者；群组/频道里管理员（含创建者）或所有者均可
+        allowed = self._is_owner(msg.from_user)
+        if not allowed and msg.chat.type != ChatType.PRIVATE and msg.from_user:
+            allowed = await self._is_group_admin(msg.chat.id, msg.from_user.id)
+        if not allowed:
+            return False
+
+        who = msg.from_user.id if msg.from_user else None
+        if is_start:
             if self.power:
                 self.armed = True
                 self.target = None
-                log.info("收到「开始」命令 chat=%s user=%s，进入选择目标状态",
-                         msg.chat.id, msg.from_user.id if msg.from_user else None)
+                log.info("收到「开始」命令 chat=%s user=%s，进入选择目标状态", msg.chat.id, who)
             return True
-
-        # 其余控制命令仅所有者有效，其他人发的一律忽略
-        if not self._is_owner(msg.from_user):
-            return False
-        if low in ("私密", "sm"):
+        if is_private_target:
             if self.power and self.armed:
                 self.target = TARGET_PRIVATE
                 self.armed = False
-                log.info("已选择目的地：私密频道")
+                log.info("已选择目的地：私密频道 chat=%s user=%s", msg.chat.id, who)
             return True
-        if low in ("云盘", "yun"):
+        if is_cloud_target:
             if self.power and self.armed:
                 self.target = TARGET_CLOUD
                 self.armed = False
-                log.info("已选择目的地：云盘")
+                log.info("已选择目的地：云盘 chat=%s user=%s", msg.chat.id, who)
             return True
         return False
 

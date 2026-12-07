@@ -7,12 +7,7 @@ import re
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
-from aiogram.types import (
-    CallbackQuery,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Message,
-)
+from aiogram.types import KeyboardButton, Message, ReplyKeyboardMarkup
 
 from .config import Config
 from .r2 import R2
@@ -24,6 +19,8 @@ log = logging.getLogger("r2-archive-bot")
 OFFICIAL_LIMIT = 20 * 1024 * 1024          # 官方 Bot API 下载上限
 LOCAL_LIMIT = 2 * 1024 * 1024 * 1024       # 自建本地 Bot API server 上限
 GROUP_FLUSH_DELAY = 1.5                     # 相册消息聚合等待（秒）
+
+GROUP_START_WORDS = {"开始", "/开始"}        # 群组/频道里的开始命令
 
 _BAD_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
@@ -56,10 +53,10 @@ class ArchiveBot:
         self.media_limit = LOCAL_LIMIT if cfg.bot_api_base else OFFICIAL_LIMIT
         self._groups: dict[str, dict] = {}
 
-        # 运行状态：开始/停止总开关；目标由隐藏命令选定，切换目标需重新点「开始」
-        self.active = False          # 是否已点「开始」
-        self.awaiting_target = False  # 已开始、等待选择转存目标
-        self.target = None           # TARGET_PRIVATE / TARGET_CLOUD / None
+        # 私聊按钮权限最高：power 为总电源，关闭即强制停止一切
+        self.power = True              # 私聊「启动/停止」控制，关闭后不再接收群组开始命令
+        self.group_started = False     # 群组/频道里是否已发过「开始」命令
+        self.target = None             # TARGET_PRIVATE / TARGET_CLOUD / None（私聊隐藏命令选择）
 
         self.router = Router()
         self.router.message.register(
@@ -67,16 +64,17 @@ class ArchiveBot:
             F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP, ChatType.CHANNEL}),
         )
         self.router.message.register(self.on_private, F.chat.type == ChatType.PRIVATE)
-        self.router.callback_query.register(self.on_callback)
 
-    # ---------- 私聊面板 ----------
+    # ---------- 私聊面板（贴在最下面打字处的常驻键盘） ----------
     @staticmethod
-    def _panel() -> InlineKeyboardMarkup:
-        return InlineKeyboardMarkup(
-            inline_keyboard=[[
-                InlineKeyboardButton(text="▶ 开始", callback_data="start"),
-                InlineKeyboardButton(text="⏹ 停止", callback_data="stop"),
-            ]]
+    def _panel() -> ReplyKeyboardMarkup:
+        return ReplyKeyboardMarkup(
+            keyboard=[[
+                KeyboardButton(text="▶ 启动"),
+                KeyboardButton(text="⏹ 停止"),
+            ]],
+            resize_keyboard=True,
+            is_persistent=True,
         )
 
     async def on_private(self, msg: Message):
@@ -93,47 +91,45 @@ class ArchiveBot:
             return
 
         if cmd == "/start":
-            # 只给按钮，不做任何说明
+            # 把按钮贴到最下面打字处
             await msg.answer("\u2063", reply_markup=self._panel())
             return
 
-        # 隐藏命令：仅在已点「开始」等待选择目标时生效
-        if self.awaiting_target:
-            if low in ("私密", "sm"):
-                self.target = TARGET_PRIVATE
-                self.awaiting_target = False
-                log.info("目标已设为：私密频道")
-            elif low in ("云盘", "yun"):
-                self.target = TARGET_CLOUD
-                self.awaiting_target = False
-                log.info("目标已设为：云盘")
-
-    async def on_callback(self, cb: CallbackQuery):
-        if self.cfg.owner_id and (not cb.from_user or cb.from_user.id != self.cfg.owner_id):
-            await cb.answer()
+        # 面板按钮（权限最高）
+        if text in ("▶ 启动", "启动", "开始"):
+            self.power = True
+            log.info("私聊：已启动，恢复接收群组开始命令")
             return
-        data = cb.data or ""
-        if data == "start":
-            # 重新点「开始」= 复位目标，等待重新选择
-            self.active = True
-            self.awaiting_target = True
-            self.target = None
-            log.info("已开始，等待选择转存目标")
-        elif data == "stop":
-            self.active = False
-            self.awaiting_target = False
-            self.target = None
-            log.info("已停止")
-        await cb.answer()
+        if text in ("⏹ 停止", "停止"):
+            self.power = False
+            self.group_started = False
+            log.info("私聊：已停止，全部活动强制停止")
+            return
 
-    # ---------- 群消息入口 ----------
+        # 隐藏命令：选择转存目标
+        if low in ("私密", "sm"):
+            self.target = TARGET_PRIVATE
+            log.info("目标已设为：私密频道")
+        elif low in ("云盘", "yun"):
+            self.target = TARGET_CLOUD
+            log.info("目标已设为：云盘")
+
+    # ---------- 群组 / 频道入口 ----------
     async def on_message(self, msg: Message):
         if msg.from_user and msg.from_user.id == self.bot.id:
             return
         if self.cfg.source_chats and msg.chat.id not in self.cfg.source_chats:
             return
-        # 未开始或未选定目标：不处理
-        if not (self.active and self.target):
+
+        # 群组/频道里的开始命令：仅在私聊总电源打开时生效
+        if (msg.text or "").strip() in GROUP_START_WORDS:
+            if self.power:
+                self.group_started = True
+                log.info("收到群组开始命令 chat=%s", msg.chat.id)
+            return
+
+        # 私聊未启动 / 群组未发开始 / 未选目标：不处理
+        if not (self.power and self.group_started and self.target):
             return
 
         # 相册：等待同组其它消息到齐后再一起处理
